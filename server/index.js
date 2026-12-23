@@ -8,9 +8,39 @@ const send = (response, status, body) => {
 
 createServer(async (request, response) => {
   const url = new URL(request.url, 'http://localhost');
+
   if (request.method === 'GET' && url.pathname === '/api/rooms') {
-    return send(response, 200, db.prepare('SELECT * FROM rooms').all());
+    const date = url.searchParams.get('date');
+    const rooms = db.prepare('SELECT * FROM rooms ORDER BY id ASC').all();
+    if (!date) {
+      return send(response, 200, rooms);
+    }
+    const activeBookings = db
+      .prepare("SELECT room_id, start_time, end_time FROM bookings WHERE date = ? AND status != 'Đã hủy' ORDER BY start_time ASC")
+      .all(date);
+    const enriched = rooms.map((room) => ({
+      ...room,
+      bookedSlots: activeBookings
+        .filter((b) => b.room_id === room.id)
+        .map((b) => ({startTime: b.start_time, endTime: b.end_time})),
+    }));
+    return send(response, 200, enriched);
   }
+
+  if (request.method === 'GET' && url.pathname === '/api/bookings') {
+    const owner = url.searchParams.get('owner') || 'Nam';
+    const rows = db
+      .prepare(
+        `SELECT b.*, r.name AS roomName
+         FROM bookings b
+         JOIN rooms r ON r.id = b.room_id
+         WHERE b.owner = ?
+         ORDER BY b.date DESC, b.start_time ASC`,
+      )
+      .all(owner);
+    return send(response, 200, rows);
+  }
+
   if (request.method === 'POST' && url.pathname === '/api/bookings') {
     let raw = '';
     for await (const chunk of request) raw += chunk;
@@ -19,13 +49,27 @@ createServer(async (request, response) => {
       return send(response, 400, {error: 'Thông tin chưa hợp lệ'});
     }
     const clash = db
-      .prepare('SELECT id FROM bookings WHERE room_id = ? AND date = ? AND start_time < ? AND end_time > ?')
+      .prepare("SELECT id FROM bookings WHERE room_id = ? AND date = ? AND status != 'Đã hủy' AND start_time < ? AND end_time > ?")
       .get(roomId, date, endTime, startTime);
     if (clash) return send(response, 409, {error: 'Phòng đã có người đặt trong giờ này'});
-    db.prepare('INSERT INTO bookings (room_id, owner, title, date, start_time, end_time) VALUES (?, ?, ?, ?, ?, ?)').run(
-      roomId, owner, title, date, startTime, endTime,
+    db.prepare("INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, status) VALUES (?, ?, ?, ?, ?, ?, 'Đã đặt')").run(
+      roomId,
+      owner,
+      title,
+      date,
+      startTime,
+      endTime,
     );
     return send(response, 201, {ok: true});
   }
+
+  if (request.method === 'PATCH' && url.pathname.match(/^\/api\/bookings\/\d+\/cancel$/)) {
+    const id = Number(url.pathname.split('/')[3]);
+    const booking = db.prepare('SELECT id, status FROM bookings WHERE id = ?').get(id);
+    if (!booking) return send(response, 404, {error: 'Không tìm thấy lịch đặt'});
+    db.prepare("UPDATE bookings SET status = 'Đã hủy' WHERE id = ?").run(id);
+    return send(response, 200, {ok: true, status: 'Đã hủy'});
+  }
+
   return send(response, 404, {error: 'Không tìm thấy'});
 }).listen(5191, () => console.log('API: http://localhost:5191'));
